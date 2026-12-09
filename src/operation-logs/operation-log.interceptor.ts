@@ -4,9 +4,39 @@ import {
   Injectable,
   NestInterceptor,
 } from '@nestjs/common';
-import { Observable } from 'rxjs';
-import { tap } from 'rxjs/operators';
+import { InjectDataSource } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
+import { from, Observable } from 'rxjs';
+import { switchMap, tap } from 'rxjs/operators';
 import { OperationLogsService } from './operation-logs.service';
+
+/**
+ * Tabelas de onde se lê o estado anterior (antes → depois) em alterações e eliminações.
+ * Lista fechada: o nome da tabela nunca vem do pedido.
+ */
+const BEFORE_TABLES: Record<string, string> = {
+  products: 'products',
+  orders: 'orders',
+  users: 'users',
+  categories: 'categories',
+  promotions: 'promotions',
+  address: 'addresses',
+  shops: 'shops',
+  settings: 'settings',
+  faqs: 'faqs',
+  returns: 'returns',
+  banners: 'banners',
+  'splash-screens': 'splash_screens',
+  'attribute-types': 'attribute_types',
+  'delivery-settings': 'delivery_settings',
+  'search-tags': 'search_tags',
+  pages: 'pages',
+  'payment-methods': 'payment_methods',
+  'delivery-methods': 'delivery_methods',
+};
+
+/** Campos que identificam o registo apagado (para "Apagou «X»"). */
+const SUMMARY_KEYS = ['name', 'title', 'shopName', 'email', 'firstName', 'lastName', 'order_number', 'status', 'question', 'key', 'price', 'stock'];
 
 /** Campos que nunca podem ficar gravados no registo de operações. */
 const SECRET_KEYS = /^(password|newPassword|currentPassword|oldPassword|confirmPassword|passwordConfirmation|token|accessToken|refreshToken|idToken|secret|clientSecret|apiKey|otp)$/i;
@@ -28,7 +58,37 @@ export function redactSecrets(value: any, depth = 0): any {
 
 @Injectable()
 export class OperationLogInterceptor implements NestInterceptor {
-  constructor(private readonly operationLogsService: OperationLogsService) {}
+  constructor(
+    private readonly operationLogsService: OperationLogsService,
+    @InjectDataSource() private readonly db: DataSource,
+  ) {}
+
+  /**
+   * Estado anterior só dos campos que o pedido vai mudar (ou um resumo, se for eliminação).
+   * Falhas aqui nunca bloqueiam o pedido.
+   */
+  private async loadBefore(entity: string, entityId: string | undefined, action: string, body: any): Promise<Record<string, any> | undefined> {
+    const table = BEFORE_TABLES[(entity || '').toLowerCase()];
+    if (!table || !entityId || !/^\d+$/.test(String(entityId)) || (action !== 'update' && action !== 'delete')) {
+      return undefined;
+    }
+    try {
+      const rows = await this.db.query(`SELECT * FROM "${table}" WHERE id = $1`, [Number(entityId)]);
+      const row = rows?.[0];
+      if (!row) return undefined;
+      const keys =
+        action === 'update' && body && typeof body === 'object' && Object.keys(body).length
+          ? Object.keys(body)
+          : SUMMARY_KEYS;
+      const before: Record<string, any> = {};
+      for (const k of keys) {
+        if (k in row && !SECRET_KEYS.test(k)) before[k] = row[k];
+      }
+      return Object.keys(before).length ? before : undefined;
+    } catch {
+      return undefined;
+    }
+  }
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
     const request = context.switchToHttp().getRequest();
@@ -49,20 +109,25 @@ export class OperationLogInterceptor implements NestInterceptor {
       return next.handle();
     }
 
-    return next.handle().pipe(
-      tap(async (result) => {
-        await this.operationLogsService.logOperation({
-          userId: user.id,
-          action,
-          entity,
-          entityId: entityId ? entityId.toString() : undefined,
-          details: {
-            body: redactSecrets(request.body),
-            params: request.params,
-            result: redactSecrets(result),
-          },
-        });
-      }),
+    return from(this.loadBefore(entity, entityId, action, request.body)).pipe(
+      switchMap((before) =>
+        next.handle().pipe(
+          tap(async (result) => {
+            await this.operationLogsService.logOperation({
+              userId: user.id,
+              action,
+              entity,
+              entityId: entityId ? entityId.toString() : undefined,
+              details: {
+                body: redactSecrets(request.body),
+                params: request.params,
+                result: redactSecrets(result),
+                ...(before ? { before: redactSecrets(before) } : {}),
+              },
+            });
+          }),
+        ),
+      ),
     );
   }
 
